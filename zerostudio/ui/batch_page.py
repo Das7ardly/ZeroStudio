@@ -9,9 +9,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..batch import AUDIO_EXTS, Rules, episode_key, match_subtitles, plan_episode
-from ..commands import build_mux_args
+from ..commands import build_mux_args, mux_inputs
 from ..jobs import Job
-from ..mediainfo import identify
+from ..mediainfo import detect_text_charset, identify
 from .fileinfo import TYPE_NAME
 from .icons import icon
 from .theme import C
@@ -357,6 +357,13 @@ class BatchMuxPage(QWidget):
             self.ctx.need_engine()
             return
         mm = self.ctx.engine.tool("mkvmerge")
+        fallback = self.ctx.settings.fallback_sub_charset or "cp1251"
+
+        def read(path, is_sub):
+            mf = identify(mm, path)
+            if is_sub:       # detect the code page here, off the GUI thread; planning then finds it remembered
+                detect_text_charset(path, fallback)
+            return mf
         for p in paths:
             ext = os.path.splitext(p)[1].lower().lstrip(".")
             if ext == "sub" and os.path.exists(os.path.splitext(p)[0] + ".idx"):
@@ -365,7 +372,7 @@ class BatchMuxPage(QWidget):
                 continue
             is_sub = ext in EXTRA_EXTS
             self._pending += 1
-            run_async(lambda p=p: identify(mm, p), lambda mf, err, p=p, s=is_sub: self._identified(p, mf, err, s))
+            run_async(lambda p=p, s=is_sub: read(p, s), lambda mf, err, p=p, s=is_sub: self._identified(p, mf, err, s))
         self._refresh()
 
     def _identified(self, path, mf, err, is_sub):
@@ -696,7 +703,7 @@ class BatchMuxPage(QWidget):
                 QMessageBox.warning(self, "Batch", f"Cannot create folder:\n{os.path.dirname(spec['output'])}\n\n{ex}")
                 return
             self.ctx.queue.add(Job("mux", os.path.basename(spec["output"]), build_mux_args(spec),
-                                   output=spec["output"], delete_on_fail=spec["output"]))
+                                   output=spec["output"], outputs=[spec["output"]], inputs=mux_inputs(spec)))
             n += 1
         self.ctx.toast(f"Queued {n} episode{'s' if n != 1 else ''}")
 

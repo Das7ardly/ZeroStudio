@@ -316,7 +316,7 @@ def plan_episode(mf, ext, rules: Rules, output: str, overrides=None):
     for idx, t in unused:
         inputs[idx]["tracks"].append({"id": t.id, "type": t.type, "use": False})
     for idx, t, d, _p in rows:
-        entry = {"id": t.id, "type": t.type, "use": d["use"], "language": d["language"], "name": d["name"],
+        entry = {"id": t.id, "type": t.type, "use": d["use"], "language": t.language_tag(d["language"]), "name": d["name"],
                  "default": d["default"], "forced": d["forced"]}
         if d.get("charset"):
             entry["charset"] = d["charset"]

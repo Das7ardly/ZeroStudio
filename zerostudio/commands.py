@@ -4,6 +4,7 @@ Arguments are written to a UTF-8 JSON option file and passed as `@file.json`, wh
 non-ASCII file names and titles safe on every Windows code page.
 """
 import os
+import re
 
 TYPE_FLAGS = {
     "video": ("--video-tracks", "--no-video"),
@@ -156,16 +157,61 @@ def build_propedit_args(spec: dict) -> list:
     return a
 
 
-def unique_path(path: str, taken=None) -> str:
+def unique_path(path: str, taken=None, exists=os.path.exists) -> str:
     """Return path, or 'name (2).ext' etc. if it exists on disk or is in `taken`."""
     taken = taken if taken is not None else set()
     root, ext = os.path.splitext(path)
     cand, n = path, 2
-    while os.path.exists(cand) or os.path.normcase(cand) in taken:
+    while exists(cand) or os.path.normcase(cand) in taken:
         cand = f"{root} ({n}){ext}"
         n += 1
     taken.add(os.path.normcase(cand))
     return cand
+
+
+def split_parts(output: str) -> list:
+    """Existing parts of a split output: 'name-001.mkv', 'name-002.mkv' ... (or the user's own 'name %02d.mkv')."""
+    folder, name = os.path.split(os.path.abspath(output))
+    m = re.search(r"%\d*d", name)
+    if m:
+        rx = re.escape(name[:m.start()]) + r"\d+" + re.escape(name[m.end():])
+    else:
+        stem, ext = os.path.splitext(name)
+        rx = re.escape(stem) + r"-\d{3}" + re.escape(ext)
+    try:
+        return sorted(os.path.join(folder, f) for f in os.listdir(folder) if re.fullmatch(rx, f, re.I))
+    except OSError:
+        return []
+
+
+def mux_inputs(spec: dict) -> list:
+    """Every file a mux job reads."""
+    files = [i["path"] for i in spec["inputs"]] + list(spec.get("attach_files", []))
+    return files + ([spec["chapters_file"]] if spec.get("chapters_file") else [])
+
+
+def extract_outputs(spec: dict) -> list:
+    """Every file an extract job writes."""
+    out = []
+    for t in spec.get("tracks", []):
+        out += [t["file"], t.get("timestamps"), t.get("cues")]
+    out += [x["file"] for x in spec.get("attachments", [])]
+    out += [spec.get("chapters"), spec.get("tags"), spec.get("cuesheet")]
+    return [f for f in out if f]
+
+
+def redirect_outputs(kind: str, args: list, outputs: list, folder: str) -> list:
+    """The same arguments, but writing into `folder`. Jobs write there and the finished files are moved to
+    their real place afterwards, so a failed job never damages a file that already exists."""
+    new = {f: os.path.join(folder, os.path.basename(f)) for f in outputs}
+    out = []
+    for i, a in enumerate(args):
+        if kind == "mux":
+            out.append(new.get(a, a) if i and args[i - 1] == "-o" else a)
+            continue
+        head, sep, tail = a.partition(":")          # mkvextract: '2:C:\\folder\\file.srt'
+        out.append(f"{head}:{new[tail]}" if sep and head.isdigit() and tail in new else new.get(a, a))
+    return out
 
 
 def quote_cmd(program: str, args: list) -> str:

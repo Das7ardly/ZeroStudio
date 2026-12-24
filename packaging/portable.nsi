@@ -2,7 +2,7 @@
 Unicode true
 Target amd64-unicode
 !ifndef VERSION
-  !define VERSION "1.9.0"
+  !define VERSION "1.9.1"
 !endif
 !define APP "ZeroStudio"
 Name "${APP} ${VERSION} Portable"

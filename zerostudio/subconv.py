@@ -1,7 +1,9 @@
 """Detect subtitle text encodings and convert files to UTF-8."""
 import codecs
 import os
+import re
 import shutil
+from collections import Counter
 
 SUB_EXTS = ("srt", "ass", "ssa", "sub", "txt", "vtt", "smi", "sami", "usf", "lrc")
 CANDIDATES = ["cp1251", "cp1252", "cp1250", "koi8_r", "iso8859_5", "cp866", "iso8859_2", "cp1253", "cp1254",
@@ -18,39 +20,28 @@ _GREEK = set("αβγδεζηθικλμνξοπρστυφχψωάέήίόύώ")
 _TURK = set("çğıöşüİ")
 
 
-def _is_ascii_letter(ch):
-    return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+# Greek or Cyrillic letter glued to a Latin one
+_MIXED = re.compile(r"(?<=[A-Za-z])[\u0370-\u052f]|[\u0370-\u052f](?=[A-Za-z])")
 
 
-def _non_latin(ch):
-    o = ord(ch)
-    return 0x0370 <= o <= 0x052F      # Greek + Cyrillic
+def _char_score(ch):
+    if ch in _CYR_COMMON or ch in _LAT_ACCENTS or ch in _GREEK or ch in _TURK:
+        return 3
+    if ch.isalpha():
+        return 1 if ch.islower() else 0.3        # stray capitals are typical of a wrong code page
+    if ch in "\u2013\u2014\u2026\u201c\u201d\u201e\u2018\u2019\u00ab\u00bb\u00a0\u2116":
+        return 1
+    return -3          # box drawing, symbols, control chars
 
 
 def _score(text):
     """Higher = more plausible natural-language text. Only non-ASCII characters matter.
     Mixing Latin and Greek/Cyrillic letters inside one word is heavily penalised: that is what a wrong
     code page produces (e.g. German 'f\u00fcr' read as Greek)."""
-    s = 0
-    n = len(text)
-    for i, ch in enumerate(text):
-        if ord(ch) < 128:
-            continue
-        if _non_latin(ch) and ((i > 0 and _is_ascii_letter(text[i - 1])) or
-                               (i + 1 < n and _is_ascii_letter(text[i + 1]))):
-            s -= 4
-            continue
-        if ch in _CYR_COMMON or ch in _LAT_ACCENTS or ch in _GREEK or ch in _TURK:
-            s += 3
-        elif ch.isalpha() and ch.islower():
-            s += 1
-        elif ch.isalpha():
-            s += 0.3        # stray capitals are typical of a wrong code page
-        elif ch in "\u2013\u2014\u2026\u201c\u201d\u201e\u2018\u2019\u00ab\u00bb\u00a0\u2116":
-            s += 1
-        else:
-            s -= 3          # box drawing, symbols, control chars
-    return s
+    counts = Counter("".join(_NON_ASCII.findall(text)))
+    mixed = Counter(_MIXED.findall(text))
+    return sum(_char_score(ch) * (n - mixed[ch]) - 4 * mixed[ch] for ch, n in counts.items())
 
 
 def detect(raw: bytes, fallback="cp1251"):

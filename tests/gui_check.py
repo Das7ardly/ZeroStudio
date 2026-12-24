@@ -54,13 +54,15 @@ check("batch: cp1251 subtitle became real Cyrillic", "Здравей" in txt)
 
 # 6. removing a running job deletes its partial output and temp file
 fake = os.path.join(work, "slow.sh"); partial = os.path.join(work, "partial.mkv"); temp = os.path.join(work, "temp.mkv")
-open(fake, "w").write(f"#!/bin/sh\necho x > '{partial}'\necho x > '{temp}'\nsleep 30\n"); os.chmod(fake, 0o755)
+open(fake, "w").write(f"#!/bin/sh\necho x > '{temp}'\nsleep 30\n"); os.chmod(fake, 0o755)
 real = dict(win.engine.paths); win.engine.paths["mkvmerge"] = fake
-job = win.queue.add(Job("mux", "slow", ["x"], output=partial, delete_on_fail=partial, temp_file=temp))
-check("remove: job started and wrote a partial file", wait(lambda: os.path.exists(partial) and os.path.exists(temp), 10))
+open(partial, "w").write("old file")
+job = win.queue.add(Job("mux", "slow", ["-o", partial], output=partial, outputs=[partial], temp_file=temp))
+check("remove: job started in its own folder", wait(lambda: os.path.isdir(job.work_dir) and os.path.exists(temp), 10))
 win.queue.remove(job.id)
-check("remove: partial output and temp file deleted, process gone",
-      wait(lambda: not os.path.exists(partial) and not os.path.exists(temp) and not win.queue.procs, 10))
+check("remove: temporary files deleted, old output untouched, process gone",
+      wait(lambda: not os.path.exists(job.work_dir) and not os.path.exists(temp) and not win.queue.procs, 10)
+      and open(partial).read() == "old file")
 win.engine.paths.update(real)
 
 # 7. extract: the same font in two episodes is written once, different tracks never collide

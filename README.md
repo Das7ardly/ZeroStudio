@@ -2,6 +2,18 @@
 
 A friendlier front end for MKVToolNix: multiplex, extract (gMKVExtractGUI-style, but batch) and in-place header editing in one window, with a shared job queue.
 
+## 1.9.1 (bug fixes)
+
+- A failed or stopped job no longer deletes or damages a file that already exists. Mux and extract jobs write into a temporary `.zs-...` folder next to the output, and the result is moved into place only when it is complete. If the old file is open in a player, the new one is saved beside it.
+- Stopping an extraction, or one that ends with an error, no longer leaves half-written files.
+- Regional language tags stay as they are: `pt-BR`, `zh-Hant` and `es-419` were turned into plain `pt`, `zh` and `es` by muxing.
+- Jobs that touch the same file wait for each other, for example two quick edits of one MKV.
+- The queue is saved while jobs run, so it survives a crash or power cut. With two ZeroStudio windows open, only the first one saves its queue.
+- Split jobs open their first part from the Jobs panel, and existing parts are reported before you overwrite them.
+- Batch episodes: changing a rule no longer freezes the window while subtitle encodings are detected again.
+- Extract: loading many files is much faster.
+- Tests: `tests/test_queue.py` covers the job queue.
+
 ## 1.9.0
 
 - Batch episodes: the Rules card shows the everyday rules (keep audio, keep subtitles, added subtitle language and name); the rest sits behind "More rules", which lists the active ones while closed. One "Add files" button takes episodes, subtitles and audio together. The page scrolls on small screens.
@@ -27,8 +39,8 @@ A friendlier front end for MKVToolNix: multiplex, extract (gMKVExtractGUI-style,
 
 ## Install (Windows 10/11, 64-bit)
 
-- **ZeroStudio-Setup-1.9.0.exe**: installs for your user only (no admin), adds Start menu and optional desktop shortcuts, uninstalls from Settings > Apps.
-- **ZeroStudio-Portable-1.9.0.exe**: unpacks the app into a folder you choose; run `ZeroStudio.exe` from there.
+- **ZeroStudio-Setup-1.9.1.exe**: installs for your user only (no admin), adds Start menu and optional desktop shortcuts, uninstalls from Settings > Apps.
+- **ZeroStudio-Portable-1.9.1.exe**: unpacks the app into a folder you choose; run `ZeroStudio.exe` from there.
 
 No Python needed. On first start ZeroStudio offers to download MKVToolNix (free, portable, about 30 MB) into its own folder, or you can point it to an MKVToolNix you already have. Settings > MKVToolNix has "Download / update automatically" for later updates.
 

@@ -72,6 +72,12 @@ class Track:
     def ext(self):
         return codec_ext(self.codec_id, self.type, self.codec)
 
+    def language_tag(self, language):
+        """The tag to write for `language`: the file's own regional tag (pt-BR, zh-Hant) while the language is
+        still the same, so muxing doesn't turn 'pt-BR' into plain Portuguese."""
+        ietf = self.props.get("language_ietf") or ""
+        return ietf if ietf and normalize(ietf) == language == self.language else language
+
     @property
     def has_cues(self):
         return self.props.get("num_index_entries", 0) > 0
@@ -218,7 +224,24 @@ ICONV_NAME = {"cp1251": "cp1251", "cp1252": "cp1252", "cp1250": "cp1250", "cp125
               "iso8859_1": "ISO-8859-1", "utf-16-le": "UTF-16LE", "utf-16-be": "UTF-16BE"}
 
 
+_charsets = {}      # (path, size, mtime, fallback) -> result of detect_text_charset
+
+
 def detect_text_charset(path: str, fallback: str) -> str:
+    """_detect_text_charset, remembered until the file changes (batch rules ask again on every change)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    key = (path, st.st_size, st.st_mtime_ns, fallback)
+    if key not in _charsets:
+        if len(_charsets) > 5000:
+            _charsets.clear()
+        _charsets[key] = _detect_text_charset(path, fallback)
+    return _charsets[key]
+
+
+def _detect_text_charset(path: str, fallback: str) -> str:
     """'' if the subtitle file is UTF-8 (or not a text sub), else its code page as mkvmerge wants it.
     The code page is detected from the text; the fallback wins ties and is used as is when it is not one
     of the code pages ZeroStudio can tell apart (e.g. Big5)."""

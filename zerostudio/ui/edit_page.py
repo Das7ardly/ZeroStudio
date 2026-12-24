@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QHBoxLayout, QHeade
 
 from ..commands import build_propedit_args
 from ..jobs import DONE, WARN, Job
+from ..languages import normalize
 from ..mediainfo import file_size_text, identify
 from .theme import C
 from .widgets import (MKV_FILTER, CheckCell, DropFilter, LangCombo, add_shortcuts, card, expand_paths, page_header, pick_files,
@@ -22,6 +23,7 @@ COL_NUM, COL_TYPE, COL_CODEC, COL_LANG, COL_NAME, COL_DEF, COL_FORCED, COL_EN = 
 def state_from(mf):
     return {"title": mf.title,
             "tracks": [{"number": t.number, "type": t.type, "language": t.language, "name": t.name,
+                        "tag": t.props.get("language_ietf") or "",
                         "default": t.default, "forced": t.forced, "enabled": t.enabled} for t in mf.tracks],
             "keep_att": {a.id: True for a in mf.attachments}, "add_att": []}
 
@@ -33,7 +35,8 @@ def diff_spec(path, mf, st, include_title=True):
     for orig, new in zip(mf.tracks, st["tracks"]):
         d = {}
         if new["language"] != orig.language:
-            d["language"] = new["language"]
+            tag = new.get("tag") or ""        # "Apply to all" copies pt-BR as pt-BR
+            d["language"] = tag if tag and normalize(tag) == new["language"] else new["language"]
         if new["name"] != orig.name:
             d["name"] = new["name"]
         for k in ("default", "forced", "enabled"):
@@ -287,7 +290,7 @@ class EditPage(QWidget):
     # ---------- apply ----------
     def _queue(self, f, spec):
         job = self.ctx.queue.add(Job("edit", "Edit " + os.path.basename(f["path"]), build_propedit_args(spec),
-                                     output=f["path"]))
+                                     output=f["path"], inputs=[f["path"]]))
         self._job_paths[job.id] = f["path"]
 
     def apply_current(self):
@@ -315,7 +318,7 @@ class EditPage(QWidget):
             if f is not src:
                 st = f["state"]
                 for mine, theirs in zip(src["state"]["tracks"], st["tracks"]):
-                    for k in ("language", "name", "default", "forced", "enabled"):
+                    for k in ("language", "tag", "name", "default", "forced", "enabled"):
                         theirs[k] = mine[k]
                 if self.title_all.isChecked():
                     st["title"] = src["state"]["title"]

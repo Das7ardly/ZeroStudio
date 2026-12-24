@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QDial
                                QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget,
                                QTableWidgetItem, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from ..commands import build_mux_args, quote_cmd, unique_path
+from ..commands import build_mux_args, mux_inputs, quote_cmd, split_parts, unique_path
 from ..jobs import Job
 from ..languages import guess_from_filename, name_tail, parse_list
 from ..mediainfo import detect_text_charset, file_size_text, identify
@@ -661,7 +661,7 @@ class MuxPage(QWidget):
                     if row["inp"] is inp:
                         t = row["track"]
                         d["tracks"].append({"id": t.id, "type": t.type, "use": row["use"],
-                                            "language": row["language"], "name": row["name"],
+                                            "language": t.language_tag(row["language"]), "name": row["name"],
                                             "default": row["default"], "forced": row["forced"],
                                             "delay": row["delay"], "charset": row["charset"]})
                 d["attachments"] = [{"id": a.id, "use": (idx, a.id) in checked_src} for a in inp["mf"].attachments]
@@ -708,21 +708,26 @@ class MuxPage(QWidget):
         if err:
             QMessageBox.information(self, "Multiplex", err)
             return
-        if os.path.exists(spec["output"]):
-            box = QMessageBox(QMessageBox.Question, "File exists",
-                              f"{os.path.basename(spec['output'])} already exists.", parent=self)
+        def existing(path):       # split jobs write name-001.mkv, name-002.mkv ... instead of name.mkv
+            return split_parts(path) if spec.get("split") else [path] if os.path.exists(path) else []
+
+        old = existing(spec["output"])
+        if old:
+            box = QMessageBox(QMessageBox.Question, "File exists", f"{os.path.basename(old[0])} already exists."
+                              if len(old) == 1 else f"{len(old)} parts already exist, e.g. "
+                              f"{os.path.basename(old[0])}.", parent=self)
             b_over = box.addButton("Overwrite", QMessageBox.DestructiveRole)
             b_ren = box.addButton("Save as new name", QMessageBox.AcceptRole)
             box.addButton(QMessageBox.Cancel)
             box.exec()
             if box.clickedButton() == b_ren:
-                spec["output"] = unique_path(spec["output"])
+                spec["output"] = unique_path(spec["output"], exists=existing)
                 self.out_edit.setText(spec["output"])
             elif box.clickedButton() != b_over:
                 return
         title = os.path.basename(spec["output"])
         self.ctx.queue.add(Job("mux", title, build_mux_args(spec), output=spec["output"],
-                               delete_on_fail=spec["output"]))
+                               outputs=[spec["output"]], inputs=mux_inputs(spec)))
         self.ctx.toast(f"Queued: {title}")
         self._output_edited = False
 

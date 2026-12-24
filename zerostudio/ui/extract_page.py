@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
                                QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QRadioButton,
                                QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from ..commands import build_extract_args, build_extract_remux
+from ..commands import build_extract_args, build_extract_remux, extract_outputs
 from ..jobs import Job
 from ..languages import BY_CODE
 from ..mediainfo import file_size_text, identify, render_template, safe_name
@@ -189,6 +189,9 @@ class ExtractPage(QWidget):
         row.addWidget(self.btn_apply)
         row.addWidget(self.btn_none)
         fl.addLayout(row)
+        # While files are still being read, names and counts are refreshed now and then instead of after every
+        # file: doing it each time takes longer the more files are loaded
+        self._load_timer = QTimer(self, singleShot=True, interval=500, timeout=self._loaded)
         self._apply_timer = QTimer(self, singleShot=True, interval=150, timeout=self.apply_filter)
         root.addWidget(fc)
 
@@ -327,7 +330,15 @@ class ExtractPage(QWidget):
             self.ctx.toast(f"Skipped {os.path.basename(path)}: no tracks mkvmerge can read ({mf.container})", error=True)
         else:
             self._add_tree_file(path, mf)
-        self._refresh()
+        if self._pending == 0:
+            self._loaded()
+        elif not self._load_timer.isActive():
+            self._load_timer.start()
+
+    def _loaded(self):
+        self._load_timer.stop()
+        self._update_selector_info()
+        self.update_names()
 
     def _add_tree_file(self, path, mf):
         self._updating = True
@@ -385,8 +396,6 @@ class ExtractPage(QWidget):
         self._apply_filter_to(entry)
         top.setExpanded(len(self.files) <= 3)
         self._updating = False
-        self._update_selector_info()
-        self.update_names()
 
     def _remove(self):
         tops = {it if it.parent() is None else it.parent() for it in self.tree.selectedItems()}
@@ -630,14 +639,16 @@ class ExtractPage(QWidget):
         mf = entry["mf"]
         title = os.path.basename(entry["path"])
         if mf.is_matroska:
-            return Job("extract", title, build_extract_args(spec), output=out_dir)
+            return Job("extract", title, build_extract_args(spec), output=out_dir,
+                       outputs=extract_outputs(spec), inputs=[entry["path"]])
         # mkvextract reads only Matroska: remux the ticked tracks to a temp MKV first, then extract with new IDs
         temp = os.path.join(out_dir, f".zerostudio-temp-{uuid.uuid4().hex[:8]}.mkv")
         pre, idmap = build_extract_remux(entry["path"], temp, [(t.id, t.type) for t in mf.tracks],
                                          [t["id"] for t in spec["tracks"]], bool(spec["chapters"]), bool(spec["tags"]))
         spec = dict(spec, path=temp, attachments=[],
                     tracks=[dict(t, id=idmap[t["id"]]) for t in spec["tracks"] if t["id"] in idmap])
-        return Job("extract", title, build_extract_args(spec), output=out_dir, pre_args=pre, temp_file=temp)
+        return Job("extract", title, build_extract_args(spec), output=out_dir, pre_args=pre, temp_file=temp,
+                   outputs=extract_outputs(spec), inputs=[entry["path"]])
 
     def _refresh(self):
         has = bool(self.files)
