@@ -6,6 +6,8 @@ non-ASCII file names and titles safe on every Windows code page.
 import os
 import re
 
+from .languages import normalize
+
 TYPE_FLAGS = {
     "video": ("--video-tracks", "--no-video"),
     "audio": ("--audio-tracks", "--no-audio"),
@@ -182,6 +184,46 @@ def split_parts(output: str) -> list:
         return sorted(os.path.join(folder, f) for f in os.listdir(folder) if re.fullmatch(rx, f, re.I))
     except OSError:
         return []
+
+
+def expected_result(spec: dict, files: dict) -> dict:
+    """What the finished file must contain, for the check after muxing. files = {input path: MediaFile}.
+    {} = cannot be checked (split output)."""
+    if spec.get("split"):
+        return {}
+    by_id = {(i, t["id"]): t for i, inp in enumerate(spec["inputs"]) for t in inp.get("tracks", [])}
+    tracks = [[by_id[(i, tid)]["type"], normalize(by_id[(i, tid)].get("language") or "und")]
+              for i, tid in spec["track_order"]]
+    durations = [files[inp["path"]].duration_ns if inp["path"] in files else 0
+                 for n, inp in enumerate(spec["inputs"]) if n == 0 or inp.get("append")]
+    first = files.get(spec["inputs"][0]["path"])
+    return {"tracks": tracks, "duration_ns": sum(durations) if all(durations) else 0,
+            "chapters": bool(first and first.chapters and spec["inputs"][0].get("chapters", True))}
+
+
+def compare_result(expect: dict, mf) -> list:
+    """Problems found in the finished file (mf = its MediaFile); [] = as planned."""
+    names = {"video": "video", "audio": "audio", "subtitles": "subtitle"}
+    out, got = [], [[t.type, t.language] for t in mf.tracks]
+    left = list(got)
+    missing = []
+    for t in expect["tracks"]:
+        if t in left:
+            left.remove(t)
+        else:
+            missing.append(f"{t[1]} {names.get(t[0], t[0])}")
+    if missing:
+        out.append("missing: " + ", ".join(missing))
+    if left:
+        out.append(f"{len(left)} track(s) that were not planned")
+    if not out and got != expect["tracks"]:
+        out.append("tracks are in another order")
+    want = expect.get("duration_ns") or 0
+    if want and mf.duration_ns < want - max(2e9, want * 0.01):
+        out.append(f"shorter than the source ({mf.duration_ns / 6e10:.1f} instead of {want / 6e10:.1f} min)")
+    if expect.get("chapters") and not mf.chapters:
+        out.append("chapters are missing")
+    return out
 
 
 def mux_inputs(spec: dict) -> list:

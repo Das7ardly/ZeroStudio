@@ -2,6 +2,14 @@
 
 A friendlier front end for MKVToolNix: multiplex, extract (gMKVExtractGUI-style, but batch) and in-place header editing in one window, with a shared job queue.
 
+## 2.0.0
+
+- **Subtitle sync** (Batch episodes > Check subtitle sync): every added .srt / .ass is compared with the text subtitles inside its episode, or with the audio when there are none. It finds a constant shift, another frame rate and cut-out breaks, shows how well the lines fit before and after, and muxes the ticked files with corrected timing. Your files are not changed. Uses [alass](https://github.com/kaegi/alass) (GPL-3.0), downloaded separately on first use.
+- **Presets** for the batch rules: switch all rules at once, save your own. "BG + EN" and "BG + EN, clean" are included.
+- **Check after muxing**: each new file is read back before it replaces anything. "Done, checked" means every planned track is there and the length matches. If something is missing, the old file stays and the new one is saved beside it. Split files are not checked.
+- **Recycle originals**: once jobs are checked, their source files can go to the Recycle Bin in one step (you are asked first). Not offered when the source doesn't say how long it is, as with many MP4 and AVI files.
+- **Better matching**: double episodes (`S01E01-E02`), `S2 - 05`, `Season 2/Show - 05`, absolute numbers (`- 1071`), dates (`2024.01.15`) and `Subs/Show.S01E03/2_English.srt`. Files that don't match are listed under the episodes: drag them onto the right one, or right-click.
+
 ## 1.9.1 (bug fixes)
 
 - A failed or stopped job no longer deletes or damages a file that already exists. Mux and extract jobs write into a temporary `.zs-...` folder next to the output, and the result is moved into place only when it is complete. If the old file is open in a player, the new one is saved beside it.
@@ -39,8 +47,8 @@ A friendlier front end for MKVToolNix: multiplex, extract (gMKVExtractGUI-style,
 
 ## Install (Windows 10/11, 64-bit)
 
-- **ZeroStudio-Setup-1.9.1.exe**: installs for your user only (no admin), adds Start menu and optional desktop shortcuts, uninstalls from Settings > Apps.
-- **ZeroStudio-Portable-1.9.1.exe**: unpacks the app into a folder you choose; run `ZeroStudio.exe` from there.
+- **ZeroStudio-Setup-2.0.0.exe**: installs for your user only (no admin), adds Start menu and optional desktop shortcuts, uninstalls from Settings > Apps.
+- **ZeroStudio-Portable-2.0.0.exe**: unpacks the app into a folder you choose; run `ZeroStudio.exe` from there.
 
 No Python needed. On first start ZeroStudio offers to download MKVToolNix (free, portable, about 30 MB) into its own folder, or you can point it to an MKVToolNix you already have. Settings > MKVToolNix has "Download / update automatically" for later updates.
 
@@ -85,6 +93,8 @@ main.py                    entry point
 zerostudio/engine.py        finds mkvmerge/mkvextract/mkvpropedit
 zerostudio/mediainfo.py     mkvmerge -J parsing, codec -> extension, naming
 zerostudio/commands.py      job spec -> command-line arguments (pure, testable)
+zerostudio/batch.py         episode matching and batch rules
+zerostudio/sync.py          subtitle sync with alass, match score
 zerostudio/jobs.py          QProcess queue, progress parsing, persistence
 zerostudio/ui/              pages, queue panel, theme, icons
 ```

@@ -1,8 +1,8 @@
-; ZeroStudio installer (per-user, no admin). Build: makensis -DVERSION=1.9.1 packaging/installer.nsi
+; ZeroStudio installer (per-user, no admin). Build: makensis -DVERSION=2.0.0 packaging/installer.nsi
 Unicode true
 Target amd64-unicode
 !ifndef VERSION
-  !define VERSION "1.9.1"
+  !define VERSION "2.0.0"
 !endif
 !define APP "ZeroStudio"
 !define PUBLISHER "ASHKELAD"

@@ -9,9 +9,9 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, Q
 from .. import APP_NAME, VERSION
 from ..engine import DOWNLOAD_PAGE, IS_WIN
 from ..paths import data_dir
-from .. import mkvsetup
+from .. import mkvsetup, sync
 from .mux_page import CHARSETS
-from .setup_dialog import MkvSetupDialog
+from .setup_dialog import AlassSetupDialog, MkvSetupDialog
 from .widgets import LangListEdit, card, open_path, page_header
 
 WINGET = "winget install MoritzBunkus.MKVToolNix"
@@ -70,6 +70,20 @@ class SettingsPage(QWidget):
         b_dl.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(DOWNLOAD_PAGE)))
         self.dir_edit.editingFinished.connect(self._detect)
         root.addWidget(ec)
+
+        # Subtitle sync
+        yc, yl = card("Subtitle sync", "alass, used by \"Check subtitle sync\" on the Batch episodes page")
+        self.alass_status = QLabel()
+        self.alass_status.setWordWrap(True)
+        yl.addWidget(self.alass_status)
+        if sync.supported():
+            yr = QHBoxLayout()
+            b_alass = QPushButton("Download alass")
+            b_alass.clicked.connect(lambda: (AlassSetupDialog(self.ctx, self).exec(), self._update_status()))
+            yr.addWidget(b_alass)
+            yr.addStretch(1)
+            yl.addLayout(yr)
+        root.addWidget(yc)
 
         # Jobs
         jc, jl = card("Jobs")
@@ -147,6 +161,8 @@ class SettingsPage(QWidget):
         self.ctx.engine_changed()
 
     def _update_status(self):
+        exe = sync.alass_exe()
+        self.alass_status.setText(f"Found: {exe}" if exe else "Not installed. It is downloaded when you first need it.")
         e = self.ctx.engine
         if e.ok:
             self.engine_status.setText(f"Found: {e.version() or 'mkvmerge'}\n{e.folder}")

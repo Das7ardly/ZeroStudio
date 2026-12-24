@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QDial
                                QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget,
                                QTableWidgetItem, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from ..commands import build_mux_args, mux_inputs, quote_cmd, split_parts, unique_path
+from ..commands import build_mux_args, expected_result, mux_inputs, quote_cmd, split_parts, unique_path
 from ..jobs import Job
 from ..languages import guess_from_filename, name_tail, parse_list
 from ..mediainfo import detect_text_charset, file_size_text, identify
@@ -727,7 +727,9 @@ class MuxPage(QWidget):
                 return
         title = os.path.basename(spec["output"])
         self.ctx.queue.add(Job("mux", title, build_mux_args(spec), output=spec["output"],
-                               outputs=[spec["output"]], inputs=mux_inputs(spec)))
+                               outputs=[spec["output"]], inputs=mux_inputs(spec),
+                               expect=expected_result(spec, {i["path"]: i["mf"] for i in self.inputs}),
+                               originals=[i["path"] for i in self.inputs]))
         self.ctx.toast(f"Queued: {title}")
         self._output_edited = False
 

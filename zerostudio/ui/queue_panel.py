@@ -1,14 +1,15 @@
 """Job queue table shown at the bottom of every page."""
 import os
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRect, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QFile, QModelIndex, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QHBoxLayout, QHeaderView,
-                               QLabel, QMenu, QPlainTextEdit, QPushButton, QStyle, QStyledItemDelegate,
+                               QLabel, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QTableView, QVBoxLayout, QWidget)
 
 from ..jobs import DONE, ERROR, QUEUED, RUNNING, STOPPED, WARN
 from .theme import C
+from ..mediainfo import file_size_text
 from .widgets import open_path, show_in_folder
 
 COLS = ("Type", "Name", "Status", "Progress", "Output")
@@ -60,7 +61,7 @@ class QueueModel(QAbstractTableModel):
             if col == 1:
                 return job.title
             if col == 2:
-                return job.status + (f": {job.message}" if job.message and job.status in (ERROR, WARN) else "")
+                return job.status + (", checked" if job.checked and job.status == DONE else "") + (f": {job.message}" if job.message and job.status in (ERROR, WARN) else "")
             if col == 3:
                 return job.progress
             if col == 4:
@@ -142,7 +143,11 @@ class QueuePanel(QWidget):
         self.btn_clear = QPushButton("Clear finished", objectName="Flat")
         self.btn_stop = QPushButton("Stop all", objectName="Flat")
         self.btn_toggle = QPushButton("Hide", objectName="Flat")
-        for b in (self.btn_clear, self.btn_stop, self.btn_toggle):
+        self.btn_recycle = QPushButton("", objectName="Flat")
+        self.btn_recycle.setToolTip("The new files were read back and have every planned track and the full length.\n"
+                                    "Moves their source files to the Recycle Bin. You are asked first.")
+        self.btn_recycle.clicked.connect(lambda: self.recycle(self.q.recyclable()))
+        for b in (self.btn_recycle, self.btn_clear, self.btn_stop, self.btn_toggle):
             hl.addWidget(b)
         lay.addWidget(head)
 
@@ -201,6 +206,37 @@ class QueuePanel(QWidget):
         total = len(self.q.jobs)
         self.counts.setText("  " + (", ".join(bits) if bits else (f"{total} finished" if total else "idle")))
         self.btn_stop.setEnabled(bool(r or q))
+        n = 0 if r or q else len(self.q.recyclable())
+        self.btn_recycle.setVisible(n > 0)
+        self.btn_recycle.setText(f"Recycle originals of {n} checked job{'s' if n != 1 else ''}")
+
+    def recycle(self, items):
+        """Move the source files of checked jobs to the Recycle Bin, after asking."""
+        files = list(dict.fromkeys(p for _job, paths in items for p in paths))
+        if not files:
+            return
+        size = sum(os.path.getsize(p) for p in files if os.path.exists(p))
+        box = QMessageBox(QMessageBox.Question, "Recycle originals",
+                          f"Move {len(files)} source file{'s' if len(files) != 1 else ''} ({file_size_text(size)}) to the "
+                          "Recycle Bin?\n\nThe new files were checked: every planned track is there and they have the "
+                          "full length. Tracks you removed exist only in the originals.", parent=self)
+        box.setDetailedText("\n".join(files))
+        yes = box.addButton("Move to Recycle Bin", QMessageBox.DestructiveRole)
+        box.setDefaultButton(box.addButton(QMessageBox.Cancel))
+        box.exec()
+        if box.clickedButton() is not yes:
+            return
+        failed = [p for p in files if os.path.exists(p) and not self._trash(p)]
+        self._update_counts()
+        if failed:
+            QMessageBox.warning(self, "Recycle originals",
+                                f"{len(failed)} file(s) stayed where they are. Network drives and NAS shares usually have "
+                                "no Recycle Bin, and a file that is open can't be moved.\n\n"
+                                + "\n".join(os.path.basename(p) for p in failed[:8]))
+
+    @staticmethod
+    def _trash(path):
+        return bool(QFile(path).moveToTrash())
 
     def selected_jobs(self):
         rows = sorted({i.row() for i in self.view.selectionModel().selectedRows()})
@@ -223,6 +259,9 @@ class QueuePanel(QWidget):
         a_log = m.addAction("View log and command")
         a_copy = m.addAction("Copy command")
         m.addSeparator()
+        rec = self.q.recyclable(jobs)
+        a_recycle = m.addAction("Move originals to Recycle Bin")
+        a_recycle.setEnabled(bool(rec))
         a_remove = m.addAction("Remove from list")
         a_stop.setEnabled(any(j.status in (QUEUED, RUNNING) for j in jobs))
         a_retry.setEnabled(any(j.status in (ERROR, STOPPED, WARN, DONE) for j in jobs))
@@ -244,6 +283,8 @@ class QueuePanel(QWidget):
             self.show_log(one)
         elif act == a_copy:
             QGuiApplication.clipboard().setText(self.q.command_line(one))
+        elif act == a_recycle:
+            self.recycle(rec)
         elif act == a_remove:
             for j in jobs:
                 self.q.remove(j.id)

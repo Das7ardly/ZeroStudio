@@ -9,8 +9,9 @@ from dataclasses import asdict, dataclass, field
 
 from PySide6.QtCore import QLockFile, QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
-from .commands import quote_cmd, redirect_outputs, unique_path
+from .commands import compare_result, quote_cmd, redirect_outputs, unique_path
 from .engine import child_env
+from .mediainfo import IdentifyError, parse_identify
 from .paths import data_dir, sub_dir
 
 QUEUED, RUNNING, DONE, WARN, ERROR, STOPPED = "Queued", "Running", "Done", "Done (warnings)", "Error", "Stopped"
@@ -29,6 +30,9 @@ class Job:
     output: str = ""              # file or folder to open/show
     outputs: list = field(default_factory=list)   # files the job creates; written to work_dir first, moved when done
     inputs: list = field(default_factory=list)    # files the job reads (edit: the file it changes)
+    expect: dict = field(default_factory=dict)    # mux: what the result must contain (commands.expected_result)
+    originals: list = field(default_factory=list)  # mux: files that may go to the Recycle Bin once checked
+    checked: bool = False         # the finished file was read back and has everything that was planned, full length
     pre_args: list = field(default_factory=list)  # optional mkvmerge step run first (remux non-MKV for extract)
     temp_file: str = ""           # removed when the job ends, whatever the result
     stage: int = 0                # 0 = pre step (if any), 1 = main tool
@@ -91,6 +95,7 @@ class JobQueue(QObject):
         self.procs = {}                # job id -> QProcess
         self._buffers = {}
         self._stopping = set()
+        self._checking = {}            # job id -> exit code of the mux whose result is being read back
         self._removed = {}             # job id -> Job removed from the list while its engine was still running
         self._save_timer = QTimer(self, singleShot=True, interval=500, timeout=self.save)
         # Only one ZeroStudio window owns the saved queue; a second one must not clean up or overwrite its jobs
@@ -135,6 +140,7 @@ class JobQueue(QObject):
         if job and job.status in (ERROR, STOPPED, WARN, DONE):
             job.status, job.progress, job.message, job.log = QUEUED, 0, "", []
             job.stage = 0
+            job.checked = False
             self._emit(job)
             self._pump()
 
@@ -276,7 +282,11 @@ class JobQueue(QObject):
 
     def _error(self, job_id, err):
         job = self.get(job_id)
-        if job and err == QProcess.FailedToStart:
+        if job and err == QProcess.FailedToStart and job_id in self._checking:
+            code = self._checking.pop(job_id)
+            self._cleanup(job_id)
+            self._checked(job, b"", code)
+        elif job and err == QProcess.FailedToStart:
             job.status, job.message = ERROR, f"Could not start {job.tool}"
             self._cleanup(job_id)
             self._remove_partial(job)
@@ -285,7 +295,15 @@ class JobQueue(QObject):
 
     def _done(self, job_id, code, status):
         job = self.get(job_id)
-        self._read(job_id)
+        if job_id in self._checking:
+            mux_code = self._checking.pop(job_id)
+            raw = self._buffers.get(job_id, b"") + bytes(self.procs[job_id].readAllStandardOutput())
+            self._cleanup(job_id)
+            if job and job_id not in self._stopping:
+                self._checked(job, raw, mux_code)
+                return
+        else:
+            self._read(job_id)
         rest = self._buffers.get(job_id, b"").decode("utf-8", "replace").strip()
         if job and rest and not rest.startswith("#GUI#"):
             job.log.append(rest)
@@ -308,6 +326,8 @@ class JobQueue(QObject):
             job.log.append("Remux to temporary MKV finished, extracting...")
             self._start(job, keep_log=True)
             return
+        elif code in (0, 1) and job.kind == "mux" and job.expect and self._start_check(job, code):
+            return
         elif code in (0, 1):
             job.status, job.progress = (WARN if code else DONE), 100
             if not code:
@@ -322,6 +342,67 @@ class JobQueue(QObject):
             self._remove_partial(job)
         self._remove_temp(job)
         self._finish_bookkeeping(job)
+
+    # ---------- check after muxing ----------
+    def _start_check(self, job, code):
+        """Read the new file back with mkvmerge -J before it replaces anything. False = nothing to read."""
+        path = os.path.join(job.work_dir, os.path.basename(job.outputs[0])) if job.outputs else ""
+        if not os.path.isfile(path):
+            return False
+        proc = QProcess(self)
+        env = QProcessEnvironment()
+        for k, v in child_env().items():
+            env.insert(k, v)
+        proc.setProcessEnvironment(env)
+        self._checking[job.id] = code
+        self._buffers[job.id] = b""
+        self.procs[job.id] = proc
+        proc.finished.connect(lambda c, st, jid=job.id: self._done(jid, c, st))
+        proc.errorOccurred.connect(lambda err, jid=job.id: self._error(jid, err))
+        job.progress = 100
+        job.log.append("Reading the new file back to check it...")
+        self._emit(job)
+        proc.start(self.engine.tool("mkvmerge"), ["-J", path])
+        return True
+
+    def _checked(self, job, raw, code):
+        try:
+            problems = compare_result(job.expect, parse_identify(json.loads(raw.decode("utf-8", "replace")), job.output))
+        except (ValueError, KeyError, IdentifyError) as e:
+            problems = [f"could not be read back ({e})"]
+        job.progress = 100
+        job.status = WARN if code or problems else DONE
+        if problems:
+            job.message = "Check the result: " + "; ".join(problems)
+            job.log.append(job.message)
+        else:
+            job.message = job.message if code else ""
+            job.checked = bool(job.expect.get("duration_ns"))
+            job.log.append("Checked: all planned tracks are there" + (", full length" if job.checked else
+                           " (the source does not say how long it is, so the length was not compared)"))
+        self._deliver(job, keep_old=bool(problems))
+        if job.status == ERROR:
+            job.checked = False
+        self._remove_temp(job)
+        self._finish_bookkeeping(job)
+
+    def recyclable(self, jobs=None):
+        """[(job, [files])]: originals of checked jobs that nothing else in the queue still needs."""
+        busy = set()
+        for j in self.jobs:
+            if j.status not in (DONE, WARN):        # waiting, running, or failed and may be run again
+                w, r = j.files()
+                busy |= w | r | {os.path.normcase(os.path.abspath(p)) for p in j.originals}
+        results = {os.path.normcase(os.path.abspath(j.output)) for j in self.jobs if j.kind == "mux" and j.output}
+        out = []
+        for j in (self.jobs if jobs is None else jobs):
+            if not (j.checked and j.status in (DONE, WARN) and os.path.isfile(j.output)):
+                continue
+            files = [p for p in j.originals if os.path.isfile(p)
+                     and os.path.normcase(os.path.abspath(p)) not in busy | results]
+            if files:
+                out.append((j, files))
+        return out
 
     @staticmethod
     def _remove_partial(job):
@@ -340,7 +421,7 @@ class JobQueue(QObject):
                     raise
                 time.sleep(wait)
 
-    def _deliver(self, job):
+    def _deliver(self, job, keep_old=False):
         """The engine succeeded: move everything it wrote from work_dir to the real output folder."""
         if not job.outputs:
             return
@@ -350,6 +431,8 @@ class JobQueue(QObject):
         try:
             for name in sorted(os.listdir(work)):
                 src, dst = os.path.join(work, name), os.path.join(target, name)
+                if keep_old and os.path.exists(dst):      # the check found something: don't replace the old file
+                    dst = unique_path(dst)
                 try:
                     self._replace(src, dst)
                 except OSError:           # the old file is open in a player: keep it, save the new one beside it
@@ -372,7 +455,7 @@ class JobQueue(QObject):
                 job.log.append(f"{len(moved)} parts: " + ", ".join(os.path.basename(m) for m in moved))
         if renamed:
             job.status = WARN
-            job.message = "The old file could not be replaced (is it open?), saved as " + ", ".join(renamed)
+            job.message = (job.message + ". " if job.message else "") + "The old file could not be replaced (is it open?), saved as " + ", ".join(renamed)
             job.log.append(job.message)
 
     @staticmethod

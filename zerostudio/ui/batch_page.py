@@ -1,19 +1,22 @@
 """Batch multiplex: many episodes + a folder of subtitles, same language rules for all."""
 import os
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QMimeData, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIntValidator
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QGridLayout, QHBoxLayout,
-                               QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QRadioButton, QScrollArea,
+                               QHeaderView, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QRadioButton, QScrollArea,
                                QSizePolicy, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from .. import sync
 from ..batch import AUDIO_EXTS, Rules, episode_key, match_subtitles, plan_episode
-from ..commands import build_mux_args, mux_inputs
+from ..commands import build_mux_args, expected_result, mux_inputs
 from ..jobs import Job
 from ..mediainfo import detect_text_charset, identify
 from .fileinfo import TYPE_NAME
 from .icons import icon
+from .setup_dialog import AlassSetupDialog
+from .sync_dialog import SyncDialog
 from .theme import C
 from .widgets import (DropFilter, LangCombo, LangListEdit, add_shortcuts, card, expand_paths, page_header, pick_files,
                       pick_folder, run_async)
@@ -25,6 +28,58 @@ DEFAULT_SUB = [("smart", "Smart: preferred, but not when audio is already that l
                ("first", "Always the first preferred subtitle"), ("none", "No default subtitle")]
 
 
+class EpisodeTree(QTreeWidget):
+    """Added files can be dragged onto another episode. Data: UserRole = path, UserRole + 2 = "added" / "episode"."""
+    paired = Signal(list, str)       # added files, episode
+    MIME = "application/x-zerostudio-added"
+
+    def __init__(self):
+        super().__init__()
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+
+    def _files(self):
+        return [i.data(0, Qt.UserRole) for i in self.selectedItems() if i.data(0, Qt.UserRole + 2) == "added"]
+
+    def mimeTypes(self):
+        return [self.MIME]
+
+    def mimeData(self, items):
+        data = QMimeData()
+        if any(i.data(0, Qt.UserRole + 2) == "added" for i in items):
+            data.setData(self.MIME, b"1")
+        return data
+
+    def startDrag(self, actions):
+        if self._files():
+            super().startDrag(actions)
+
+    def _episode_at(self, pos):
+        it = self.itemAt(pos)
+        while it is not None and it.parent() is not None:
+            it = it.parent()
+        return it.data(0, Qt.UserRole) if it is not None and it.data(0, Qt.UserRole + 2) == "episode" else ""
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasFormat(self.MIME):
+            e.acceptProposedAction()
+
+    def dragMoveEvent(self, e):
+        super().dragMoveEvent(e)          # scrolls near the edges
+        if e.mimeData().hasFormat(self.MIME) and self._episode_at(e.position().toPoint()):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dropEvent(self, e):
+        episode, files = self._episode_at(e.position().toPoint()), self._files()
+        e.setDropAction(Qt.IgnoreAction)       # the list is rebuilt from the plan, Qt must not move rows itself
+        e.accept()
+        if episode and files:
+            QTimer.singleShot(0, lambda: self.paired.emit(files, episode))
+
+
 class BatchMuxPage(QWidget):
     def __init__(self, app_ctx, parent=None):
         super().__init__(parent)
@@ -34,6 +89,8 @@ class BatchMuxPage(QWidget):
         self.subs = {}           # added files (subtitles and audio): path -> MediaFile
         self.overrides = {}      # episode path -> {"source:track_id": keep?}
         self.plans = {}          # episode path -> (spec, summary)
+        self.manual = {}         # added file -> episode chosen by hand ('' = none)
+        self.synced = {}         # (episode, added file) -> (corrected copy, "+2.4 s")
         self.unchecked = set()   # episodes the user excluded
         self._pending = 0
 
@@ -58,6 +115,15 @@ class BatchMuxPage(QWidget):
 
         # Rules
         rc, rl = card("Rules", "applied to every episode")
+        self.preset = QComboBox()
+        self.preset.setMinimumWidth(200)
+        self.preset.setToolTip("Switch all rules below at once, More rules included")
+        self.btn_preset_save = QPushButton("Save as preset", objectName="Flat")
+        self.btn_preset_del = QPushButton("Delete", objectName="Flat")
+        rc.title_row.addWidget(QLabel("Preset", objectName="Muted"))
+        rc.title_row.addWidget(self.preset)
+        rc.title_row.addWidget(self.btn_preset_save)
+        rc.title_row.addWidget(self.btn_preset_del)
         g = QGridLayout()       # everyday rules, always visible
         g2 = QGridLayout()      # the rest, behind "More rules"
         for grid in (g, g2):
@@ -173,7 +239,8 @@ class BatchMuxPage(QWidget):
         ec, el = card("Episodes")
         self.status = QLabel("", objectName="Muted")
         ec.title_row.addWidget(self.status)
-        self.tree = QTreeWidget()
+        self.tree = EpisodeTree()
+        self.tree.paired.connect(self._pair)
         self.tree.setHeaderLabels(["Episode / track", "Now in the file", "After muxing", "Notes"])
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.setAlternatingRowColors(True)
@@ -208,8 +275,8 @@ class BatchMuxPage(QWidget):
         for b in (self.btn_eps, self.btn_folder, self.btn_remove, self.btn_clear):
             br.addWidget(b)
         br.addStretch(1)
-        self.btn_reset = QPushButton("Undo my ticks", objectName="Flat")
-        self.btn_reset.setToolTip("Forget the tracks you ticked or unticked by hand and use the rules again")
+        self.btn_reset = QPushButton("Undo my changes", objectName="Flat")
+        self.btn_reset.setToolTip("Forget what you ticked, paired or synced by hand and use the rules again")
         self.btn_reset.clicked.connect(self._reset_overrides)
         br.addWidget(self.btn_reset)
         self.btn_expand = QPushButton("Expand all", objectName="Flat")
@@ -242,6 +309,11 @@ class BatchMuxPage(QWidget):
         arow = QHBoxLayout()
         self.summary = QLabel("", objectName="Muted")
         arow.addWidget(self.summary, 1)
+        self.btn_sync = QPushButton("Check subtitle sync")
+        self.btn_sync.setToolTip("Compares every added .srt / .ass with its episode and corrects the timing: constant "
+                                 "shift, other frame rate, cut-out breaks.\nYour files are not changed.")
+        self.btn_sync.clicked.connect(self.check_sync)
+        arow.addWidget(self.btn_sync)
         self.btn_go = QPushButton("Mux episodes", objectName="Primary")
         self.btn_go.setToolTip("Ctrl+Enter")
         self.btn_go.setIcon(icon("play", C["on_accent"], 18))
@@ -251,6 +323,9 @@ class BatchMuxPage(QWidget):
 
         # Signals
         self._timer = QTimer(self, singleShot=True, interval=250, timeout=self.replan)
+        self.preset.activated.connect(lambda _i: self._use_preset(self.preset.currentData()))
+        self.btn_preset_save.clicked.connect(self._save_preset)
+        self.btn_preset_del.clicked.connect(self._delete_preset)
         for w in (self.audio_keep, self.sub_keep, self.ext_name, self.ext_audio_name, self.ext_audio_delay,
                   self.audio_nums, self.sub_nums):
             w.textChanged.connect(self._timer.start)
@@ -278,7 +353,116 @@ class BatchMuxPage(QWidget):
         for w in (self, self.tree):
             DropFilter(w, lambda paths: self.add_paths(expand_paths(paths, VIDEO_EXTS + EXTRA_EXTS)))
         add_shortcuts(self, add=self.btn_eps.click, start=self.btn_go.click, remove=(self.tree, self._remove))
+        self._show_presets()
         self._refresh()
+
+    # ---------- presets ----------
+    def _show_presets(self):
+        """Fill the list and select the preset that equals the current rules ("Own rules" when none does)."""
+        s = self.ctx.settings
+        now = s.current_preset()
+        self.preset.blockSignals(True)
+        self.preset.clear()
+        if not now:
+            self.preset.addItem("Own rules", "")
+        for name in s.batch_presets:
+            self.preset.addItem(name, name)
+        self.preset.setCurrentIndex(max(0, self.preset.findData(now)))
+        self.preset.blockSignals(False)
+        self.btn_preset_del.setEnabled(bool(now))
+
+    def _use_preset(self, name):
+        if not name:
+            return
+        s = self.ctx.settings
+        s.apply_preset(name)
+        widgets = {self.audio_keep: s.batch_audio_keep, self.sub_keep: s.batch_sub_keep, self.ext_name: s.batch_ext_name,
+                   self.ext_audio_name: s.batch_ext_audio_name, self.ext_audio_delay: str(s.batch_ext_audio_delay or "0"),
+                   self.audio_nums: s.batch_audio_nums, self.sub_nums: s.batch_sub_nums}
+        for edit, text in widgets.items():
+            edit.setText(text)
+        for box, on in ((self.keep_und, s.batch_keep_und), (self.drop_subs, s.batch_drop_embedded_subs),
+                        (self.drop_sdh, s.batch_drop_sdh), (self.drop_img, s.batch_drop_image_subs),
+                        (self.one_per_lang, s.batch_one_sub_per_lang), (self.reorder, s.batch_reorder)):
+            box.setChecked(bool(on))
+        for combo, val in ((self.default_sub, s.batch_default_sub), (self.audio_num_mode, s.batch_audio_by_num),
+                           (self.sub_num_mode, s.batch_sub_by_num)):
+            combo.setCurrentIndex(max(0, combo.findData(val)))
+        self.ext_lang.set_code(s.batch_ext_lang)
+        self.ext_audio_lang.set_code(s.batch_ext_audio_lang)
+        self._timer.stop()
+        self.replan()
+
+    def _save_preset(self):
+        self._save_prefs()
+        s = self.ctx.settings
+        name, ok = QInputDialog.getText(self, "Save preset", "Name for these rules:", text=s.current_preset())
+        name = name.strip()
+        if not ok or not name:
+            return
+        if name in s.batch_presets and s.batch_presets[name] != s.rules_dict() and QMessageBox.question(
+                self, "Save preset", f"Replace the preset \u201c{name}\u201d?") != QMessageBox.Yes:
+            return
+        s.batch_presets[name] = s.rules_dict()
+        self._save_prefs()
+        self._show_presets()
+        self.ctx.toast(f"Preset saved: {name}")
+
+    def _delete_preset(self):
+        name = self.preset.currentData()
+        if name and QMessageBox.question(self, "Delete preset", f"Delete the preset \u201c{name}\u201d? The rules on this "
+                                         "page stay as they are.") == QMessageBox.Yes:
+            self.ctx.settings.batch_presets.pop(name, None)
+            self._save_prefs()
+            self._show_presets()
+
+    # ---------- pairing and sync ----------
+    def _pair(self, files, episode):
+        for f in files:
+            if f in self.subs:
+                self.manual[f] = episode
+        self.replan()
+
+    def _sync_items(self):
+        items = []
+        for e, (_spec, summ) in self.plans.items():
+            if e in self.unchecked:
+                continue
+            subs = list(dict.fromkeys(x["path"] for x in summ["tracks"] if x["external"] and x["use"]
+                                      and os.path.splitext(x["path"])[1].lower() in sync.SYNC_EXTS))
+            if subs:
+                items.append((self.episodes[e], subs))
+        return items
+
+    def check_sync(self):
+        if not self.ctx.engine.ok:
+            self.ctx.need_engine()
+            return
+        if not sync.alass_exe():
+            if not sync.supported():
+                QMessageBox.information(self, "Subtitle sync", "Install alass (alass-cli) so it is in the PATH, then try again.")
+                return
+            if QMessageBox.question(self, "Subtitle sync", "This needs alass, a free tool that lines subtitles up with a "
+                                    "video. Download it now (about 25 MB, no admin rights)?") != QMessageBox.Yes:
+                return
+            AlassSetupDialog(self.ctx, self).exec()
+            if not sync.alass_exe():
+                return
+        self.replan()
+        items = self._sync_items()
+        if not items:
+            return
+        dlg = SyncDialog(self.ctx, items, self)
+        if dlg.exec():
+            self.use_synced(dlg.results, dlg.chosen)
+
+    def use_synced(self, results, chosen):
+        for r in results:
+            self.synced.pop((r["episode"], r["sub"]), None)
+        for r in chosen:
+            self.synced[(r["episode"], r["sub"])] = (r["file"], r["shift"])
+        self.replan()
+        self.ctx.toast(f"{len(chosen)} subtitle{'s' if len(chosen) != 1 else ''} will be muxed with corrected timing")
 
     def _toggle_more(self, on, save=True):
         self.more.setVisible(on)
@@ -400,6 +584,8 @@ class BatchMuxPage(QWidget):
     def _clear(self):
         self.episodes, self.subs, self.plans = {}, {}, {}
         self.overrides.clear()
+        self.manual.clear()
+        self.synced.clear()
         self.unchecked.clear()
         self.replan()
 
@@ -420,9 +606,10 @@ class BatchMuxPage(QWidget):
     def replan(self):
         rules = self.rules()
         self._update_more_summary()
+        self._show_presets()
         outputs = set()
         eps = self._sorted_episodes()
-        matched, unmatched = match_subtitles(eps, sorted(self.subs))
+        matched, unmatched = match_subtitles(eps, sorted(self.subs), self.manual)
         self.plans = {}
         expanded = {self.tree.topLevelItem(i).data(0, Qt.UserRole) for i in range(self.tree.topLevelItemCount())
                     if self.tree.topLevelItem(i).isExpanded()}
@@ -440,13 +627,16 @@ class BatchMuxPage(QWidget):
             while os.path.normcase(out) in outputs:
                 out, n_ = f"{root_} ({n_}){ext_}", n_ + 1
             outputs.add(os.path.normcase(out))
-            spec, summ = plan_episode(mf, ext, rules, out, self.overrides.get(e))
+            spec, summ = plan_episode(mf, ext, rules, out, self.overrides.get(e),
+                                      {p: self.synced[(e, p)] for p, _ in ext
+                                       if (e, p) in self.synced and os.path.isfile(self.synced[(e, p)][0])})
             self.plans[e] = (spec, summ)
             it = QTreeWidgetItem(self.tree)
             it.setText(0, os.path.basename(e))
             it.setFont(0, bold)
             it.setToolTip(0, f"{e}\n-> {spec['output']}")
             it.setData(0, Qt.UserRole, e)
+            it.setData(0, Qt.UserRole + 2, "episode")
             before_a = [t.language for t in mf.tracks if t.type == "audio"]
             before_s = [t.language + ("(f)" if t.forced else "") for t in mf.tracks if t.type == "subtitles"]
             it.setText(1, f"A: {' '.join(before_a) or '-'}   S: {' '.join(before_s) or '-'}")
@@ -463,23 +653,41 @@ class BatchMuxPage(QWidget):
                 notes.append(f"{added_a} audio added")
             if added_s:
                 notes.append(f"{added_s} subtitle{'s' if added_s != 1 else ''} added")
+            moved = sum(1 for x in summ["tracks"] if x["synced"] and x["use"])
+            if moved:
+                notes.append(f"{moved} synced")
             if any(x["manual"] for x in summ["tracks"]):
                 notes.append("your changes")
             warn = list(summ["notes"])
             if not ext and self.subs:
                 warn.append("no added file matched")
             it.setText(3, "; ".join(notes + warn))
+            it.setToolTip(3, "\n".join(notes + warn))
             if warn:
                 it.setForeground(3, QColor(C["warn"]))
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
             it.setCheckState(0, Qt.Unchecked if e in self.unchecked else Qt.Checked)
             self._add_track_rows(it, summ["tracks"], e)
             it.setExpanded(e in expanded or (first_time and len(eps) <= 2))
+        if unmatched:
+            top = QTreeWidgetItem(self.tree)
+            top.setText(0, f"Not matched ({len(unmatched)})")
+            top.setText(1, "drag onto an episode or right-click")
+            top.setForeground(0, QColor(C["warn"]))
+            top.setForeground(1, QColor(C["muted"]))
+            top.setFont(0, bold)
+            for p in unmatched:
+                ch = QTreeWidgetItem(top)
+                ch.setText(0, os.path.basename(p))
+                ch.setToolTip(0, p)
+                ch.setData(0, Qt.UserRole, p)
+                ch.setData(0, Qt.UserRole + 2, "added")
+            top.setExpanded(True)
         self.tree.blockSignals(False)
         self.tree.verticalScrollBar().setValue(scroll)
         if unmatched:
-            names = ", ".join(os.path.basename(u) for u in unmatched[:4]) + (" ..." if len(unmatched) > 4 else "")
-            self.unmatched.setText(f"{len(unmatched)} added file(s) did not match an episode: {names}")
+            self.unmatched.setText(f"{len(unmatched)} added file{'s' if len(unmatched) != 1 else ''} did not match an "
+                                   "episode and will not be muxed. See the end of the list.")
         else:
             self.unmatched.setText("")
         self._refresh()
@@ -504,6 +712,7 @@ class BatchMuxPage(QWidget):
             if x["external"]:
                 ch.setText(0, f"+ {os.path.basename(x['path'])}")
                 ch.setData(0, Qt.UserRole, x["path"])
+                ch.setData(0, Qt.UserRole + 2, "added")
                 ch.setToolTip(0, x["path"])
                 ch.setText(1, f"not in the file (new {'audio' if t.type == 'audio' else 'subtitle'})")
                 ch.setForeground(1, QColor(C["muted"]))
@@ -531,6 +740,8 @@ class BatchMuxPage(QWidget):
                     after += "  added"
                     if x["charset"]:
                         after += f", {x['charset']} -> UTF-8"
+                    if x["synced"]:
+                        after += f", timing {x['synced']}"
                     if x["delay"]:
                         after += f", {x['delay']:+d} ms"
                 if x["manual"]:
@@ -551,11 +762,18 @@ class BatchMuxPage(QWidget):
 
     def _reset_overrides(self):
         self.overrides.clear()
+        self.manual.clear()
+        self.synced.clear()
         self.replan()
 
     def _menu(self, pos):
         item = self.tree.itemAt(pos)
         data = item.data(0, Qt.UserRole + 1) if item else None
+        if item is not None and not data and item.data(0, Qt.UserRole + 2) == "added":
+            m = QMenu(self)
+            self._add_pair_menu(m, item, "")
+            m.exec(self.tree.viewport().mapToGlobal(pos))
+            return
         if not data:
             return
         episode, key = data
@@ -571,6 +789,12 @@ class BatchMuxPage(QWidget):
             m.addSeparator()
             a_keep_n = m.addAction(f"Keep {label} in all episodes (same track number)")
             a_drop_n = m.addAction(f"Remove {label} in all episodes (same track number)")
+        if x["external"]:
+            m.addSeparator()
+            self._add_pair_menu(m, item, episode)
+            if x["synced"]:
+                m.addAction("Use the original timing").triggered.connect(
+                    lambda: (self.synced.pop((episode, x["path"]), None), self.replan()))
         m.addSeparator()
         a_reset = m.addAction("Undo my ticks in this episode")
         act = m.exec(self.tree.viewport().mapToGlobal(pos))
@@ -591,6 +815,18 @@ class BatchMuxPage(QWidget):
         elif act == a_reset:
             self.overrides.pop(episode, None)
             self.replan()
+
+    def _add_pair_menu(self, menu, item, episode):
+        files = self.tree._files()
+        path = item.data(0, Qt.UserRole)
+        files = files if path in files else [path]
+        sub = menu.addMenu("Add to episode" if not episode else "Move to episode")
+        sub.setStyleSheet("QMenu { menu-scrollable: 1; }")
+        for e in self._sorted_episodes():
+            if e != episode:
+                sub.addAction(os.path.basename(e)).triggered.connect(lambda _c=False, e=e: self._pair(files, e))
+        if episode:
+            menu.addAction("Don't add this file").triggered.connect(lambda: self._pair(files, ""))
 
     def _apply_everywhere(self, episode, x, keep):
         """Match the same track in other episodes: same type, language, added-or-not, and its position
@@ -668,6 +904,7 @@ class BatchMuxPage(QWidget):
         if self.rb_custom.isChecked() and not self.out_dir.text().strip():
             QMessageBox.information(self, "Batch", "Choose an output folder.")
             return
+        self._timer.stop()
         self.replan()
         todo = [e for e in self._sorted_episodes() if e not in self.unchecked]
         if not todo:
@@ -702,8 +939,12 @@ class BatchMuxPage(QWidget):
             except OSError as ex:
                 QMessageBox.warning(self, "Batch", f"Cannot create folder:\n{os.path.dirname(spec['output'])}\n\n{ex}")
                 return
+            mf = self.episodes[e]
+            added = list(dict.fromkeys(x["path"] for x in self.plans[e][1]["tracks"] if x["external"] and x["use"]))
+            added += [os.path.splitext(p)[0] + ".sub" for p in added if p.lower().endswith(".idx")]
             self.ctx.queue.add(Job("mux", os.path.basename(spec["output"]), build_mux_args(spec),
-                                   output=spec["output"], outputs=[spec["output"]], inputs=mux_inputs(spec)))
+                                   output=spec["output"], outputs=[spec["output"]], inputs=mux_inputs(spec),
+                                   expect=expected_result(spec, {e: mf}), originals=[e] + added))
             n += 1
         self.ctx.toast(f"Queued {n} episode{'s' if n != 1 else ''}")
 
@@ -720,5 +961,6 @@ class BatchMuxPage(QWidget):
         self.status.setText("  " + ", ".join(bits) if bits else "")
         self.summary.setText("Expand an episode to see every track: what it has now and what it gets after muxing."
                              if has else "")
+        self.btn_sync.setEnabled(not self._pending and bool(self._sync_items()))
         self.btn_go.setEnabled(n > 0 and not self._pending)
         self.btn_go.setText(f"Mux {n} episode{'s' if n != 1 else ''}" if n else "Mux episodes")

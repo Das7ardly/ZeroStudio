@@ -6,46 +6,97 @@ from dataclasses import dataclass, field
 from .languages import guess_from_filename, name_tail, normalize, parse_list
 from .mediainfo import detect_text_charset
 
-_EP_PATTERNS = [
-    re.compile(r"[Ss](\d{1,2})[ ._-]*[Ee](\d{1,3})"),          # S01E02, s1e2, S01.E02
-    re.compile(r"(?<!\d)(\d{1,2})[xX](\d{2,3})(?!\d)"),         # 1x02
-    re.compile(r"(?<![A-Za-z])[Ee][Pp]?(\d{1,3})(?!\d)"),        # E02, Ep02 (not Se7en, Blade2)
-    re.compile(r"(?:^|[ ._\-\[])(\d{2,3})(?:[ ._\-\]v]|$)"),     # " - 02 ", "[02]"
+_NOISE = re.compile(r"(?i)(1080p|720p|2160p|480p|576p|x26[45]|h\.?26[45]|\b(?:8|10)bit|ddp?\d\.\d|aac\d\.\d|5\.1|7\.1)")
+_SXXEXX = re.compile(r"(?i)(?<![a-z])s(\d{1,2})[ ._-]*e(\d{1,3})((?:[ ._-]*e\d{1,3}|-\d{1,3}(?!\d))*)")
+_NXNN = re.compile(r"(?<!\d)(\d{1,2})x(\d{2,3})(?!\d)", re.I)
+_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})[ ._-](0[1-9]|1[0-2])[ ._-](0[1-9]|[12]\d|3[01])(?!\d)")
+_WORDS = re.compile(r"(?i)(?<![a-z])season[ ._-]*(\d{1,2})[ ._-]*(?:episode|ep?)[ ._-]*(\d{1,3})(?!\d)")
+_S_NUM = re.compile(r"(?i)(?<![a-z0-9])(?:s|season[ ._]*)(\d{1,2})[ ._]*-?[ ._]+(\d{2,3})(?!\d)")     # "Show S2 - 05"
+_LOOSE = [
+    re.compile(r"(?<![A-Za-z])[Ee][Pp]?(\d{1,3})(?!\d)"),                          # E02, Ep02 (not Se7en, Blade2)
+    re.compile(r" - (?!(?:19|20)\d\d(?!\d))(\d{2,4})(?:v\d)?(?=[ ._\[(]|$)"),        # "Show - 1071 [1080p]"
+    re.compile(r"(?:^|[ ._\-\[])(\d{2,3})(?:[ ._\-\]v]|$)"),                        # " 02 ", "[02]"
 ]
+_FOLDER_SEASON = re.compile(r"(?i)(?<![a-z0-9])(?:season|сезон|s)[ ._-]*(\d{1,2})(?![a-z0-9])")
+
+
+def _exact(name):
+    """Season and episodes from an unmistakable marker (S01E02, 1x02, a date), or None."""
+    m = _SXXEXX.search(name)
+    if m:
+        eps = [int(m.group(2))]
+        for sep, n in re.findall(r"(-?)[ ._-]*e?(\d{1,3})", m.group(3), re.I):
+            n = int(n)
+            if sep and eps[-1] < n <= eps[-1] + 10:        # E01-E03 = 1, 2, 3
+                eps += range(eps[-1] + 1, n + 1)
+            elif not sep and n != eps[-1]:                 # E01E02
+                eps.append(n)
+        return int(m.group(1)), tuple(eps)
+    m = _NXNN.search(name) or _WORDS.search(name)
+    if m:
+        return int(m.group(1)), (int(m.group(2)),)
+    m = _DATE.search(name)          # daily shows: 2024.01.15 = "season" 2024, "episode" 115
+    if m:
+        return int(m.group(1)), (int(m.group(2)) * 100 + int(m.group(3)),)
+    return None
+
+
+def episode_info(path: str):
+    """(season, (episodes...)): 'S01E01-E02' -> (1, (1, 2)), 'Show S2 - 05' -> (2, (5,)), 'Show - 07' -> (0, (7,)).
+    Season 0 = unknown. The folder helps: 'Season 2/Show - 05.mkv', 'Subs/Show.S01E03/2_English.srt'."""
+    name = _NOISE.sub(" ", os.path.splitext(os.path.basename(path))[0])
+    folder = _NOISE.sub(" ", os.path.basename(os.path.dirname(path)))
+    found = _exact(name) or _exact(folder)
+    if found:
+        return found
+    m = _S_NUM.search(name)
+    if m:
+        return int(m.group(1)), (int(m.group(2)),)
+    for rx in _LOOSE:
+        m = rx.search(name)
+        if m:
+            fs = _FOLDER_SEASON.search(folder)
+            return (int(fs.group(1)) if fs else 0), (int(m.group(1)),)
+    return None
 
 
 def episode_key(path: str):
-    """'Show.S01E02.1080p.mkv' -> (1, 2); 'Show - 07.srt' -> (0, 7); None if no number found."""
-    name = os.path.splitext(os.path.basename(path))[0]
-    name = re.sub(r"(?i)(1080p|720p|2160p|480p|x26[45]|h\.?26[45]|10bit|ddp?\d\.\d|aac\d\.\d|5\.1|7\.1)", " ", name)
-    for i, pat in enumerate(_EP_PATTERNS):
-        m = pat.search(name)
-        if m:
-            if i < 2:
-                return int(m.group(1)), int(m.group(2))
-            return 0, int(m.group(1))
-    return None
+    """'Show.S01E02.1080p.mkv' -> (1, 2); first episode of a double one; None if no number found."""
+    info = episode_info(path)
+    return (info[0], info[1][0]) if info else None
 
 
 def _norm_base(path):
     return re.sub(r"[\W_]+", "", os.path.splitext(os.path.basename(path))[0].lower())
 
 
-def match_subtitles(episodes, subs):
-    """Return ({episode_path: [sub paths]}, [unmatched subs]). Episode number first, then file-name prefix."""
+def match_subtitles(episodes, subs, manual=None):
+    """Return ({episode_path: [sub paths]}, [unmatched subs]). Episode number first, then file-name prefix.
+    manual = {sub path: episode path, or '' for none} wins over everything."""
     result = {e: [] for e in episodes}
-    keys = {}
-    for e in episodes:
-        k = episode_key(e)
+    manual = manual or {}
+    info = {e: episode_info(e) for e in episodes}
+    keys, full = {}, {}
+    for e, k in info.items():
         if k is not None:
-            keys.setdefault(k, []).append(e)
+            keys.setdefault((k[0], k[1][0]), []).append(e)
+            full.setdefault(k, []).append(e)
     unmatched = []
     for s in subs:
+        if s in manual and (not manual[s] or manual[s] in result):
+            if manual[s]:
+                result[manual[s]].append(s)
+            else:
+                unmatched.append(s)
+            continue
         target = None
         sb = _norm_base(s)
-        k = episode_key(s)
-        # 1. exactly the same season and episode number (S01E10 never lands on S01E1)
-        if k is not None and len(keys.get(k) or []) == 1:
+        ki = episode_info(s)
+        k = (ki[0], ki[1][0]) if ki else None
+        # 1. exactly the same season and episodes (S01E10 never lands on S01E1), then the same first episode
+        if ki is not None and len(full.get(ki) or []) == 1:
+            target = full[ki][0]
+        elif k is not None and len(keys.get(k) or []) == 1:
             target = keys[k][0]
         # 2. same base name (Movie.mkv <- Movie.bg.srt); the longest match wins (Aliens.srt -> Aliens.mkv)
         if target is None:
@@ -167,11 +218,13 @@ def track_key(source, track_id):
     return f"{source}:{track_id}"
 
 
-def plan_episode(mf, ext, rules: Rules, output: str, overrides=None):
+def plan_episode(mf, ext, rules: Rules, output: str, overrides=None, synced=None):
     """mf = MediaFile of the episode, ext = [(path, MediaFile)] added subtitle / audio files.
     overrides = {"source:track_id": True/False} manual keep/remove choices for this episode.
+    synced = {added path: (corrected UTF-8 copy, "+2.4 s")} subtitle files to mux in their corrected version.
     Returns (mkvmerge spec, summary dict)."""
     notes = []
+    synced = synced or {}
     overrides = overrides or {}
 
     def lang_ok(lang, prefs):
@@ -213,7 +266,8 @@ def plan_episode(mf, ext, rules: Rules, output: str, overrides=None):
                 d = {"use": True, "language": guess_from_filename(path, mf.path) or rules.ext_lang, "name": rules.ext_name,
                      "default": False, "forced": "forced" in [x.lower() for x in name_tail(path, mf.path)], "external": True, "reason": "",
                      "sdh": is_sdh(t, path, mf.path), "image": is_image_sub(t, path),
-                     "charset": detect_text_charset(path, rules.fallback_charset)}
+                     "charset": "" if path in synced else detect_text_charset(path, rules.fallback_charset),
+                     "synced": synced[path][1] if path in synced else ""}
             elif t.type == "audio":
                 lang = guess_from_filename(path, mf.path)
                 if not lang or lang == "und":
@@ -312,7 +366,7 @@ def plan_episode(mf, ext, rules: Rules, output: str, overrides=None):
         ordered = rows
 
     inputs = [{"path": mf.path, "tracks": [], "chapters": True, "tags": True}]
-    inputs += [{"path": p, "tracks": [], "chapters": False} for p, _ in ext]
+    inputs += [{"path": synced[p][0] if p in synced else p, "tracks": [], "chapters": False} for p, _ in ext]
     for idx, t in unused:
         inputs[idx]["tracks"].append({"id": t.id, "type": t.type, "use": False})
     for idx, t, d, _p in rows:
@@ -342,8 +396,8 @@ def plan_episode(mf, ext, rules: Rules, output: str, overrides=None):
             n += 1
             position[(idx, t.id)] = n
     tracks = []
-    for idx, t, d, _p in rows:
-        tracks.append({"source": idx, "path": inputs[idx]["path"], "track": t, "use": d["use"],
+    for idx, t, d, p in rows:
+        tracks.append({"source": idx, "path": p, "synced": d.get("synced", ""), "track": t, "use": d["use"],
                        "external": d["external"], "language": d["language"], "name": d["name"],
                        "default": d["default"], "forced": d["forced"], "charset": d.get("charset", ""),
                        "delay": d.get("delay", 0), "reason": d.get("reason", ""), "sdh": d["sdh"],

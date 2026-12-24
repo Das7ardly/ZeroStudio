@@ -58,6 +58,20 @@ def _check_png():
     return str(path).replace("\\", "/")
 
 
+def _arrow_png():
+    path = sub_dir("res") / "arrow.png"
+    if not path.exists():
+        pm = QPixmap(32, 32)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(C["muted"]), 4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPolyline([QPointF(7, 12), QPointF(16, 21), QPointF(25, 12)])
+        p.end()
+        pm.save(str(path))
+    return str(path).replace("\\", "/")
+
+
 def apply(app):
     app.setStyle("Fusion")
     pal = QPalette()
@@ -73,7 +87,7 @@ def apply(app):
     pal.setColor(QPalette.Disabled, QPalette.Text, QColor(C["muted"]))
     pal.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(C["muted"]))
     app.setPalette(pal)
-    app.setStyleSheet(QSS.format(check=_check_png(), dash=_dash_png(), **C))
+    app.setStyleSheet(QSS.format(check=_check_png(), dash=_dash_png(), arrow=_arrow_png(), **C))
 
 
 QSS = """
@@ -106,7 +120,8 @@ QPushButton#Flat:hover {{ color: {text}; }}
 QLineEdit, QComboBox, QPlainTextEdit, QTextEdit {{ background: {surface2}; border: 1px solid {border}; border-radius: 6px;
     padding: 4px 8px; color: {text}; selection-background-color: {accent}; selection-color: {on_accent}; }}
 QLineEdit:focus, QComboBox:focus {{ border-color: {accent}; }}
-QComboBox::drop-down {{ border: none; width: 18px; }}
+QComboBox::drop-down {{ border: none; width: 24px; }}
+QComboBox::down-arrow {{ image: url({arrow}); width: 12px; height: 12px; }}
 QComboBox QAbstractItemView {{ background: {surface2}; border: 1px solid {border}; selection-background-color: {accent};
     selection-color: {on_accent}; outline: 0; }}
 QTableView, QTreeView, QListView {{ background: {surface}; alternate-background-color: {surface2}; border: 1px solid {border};
